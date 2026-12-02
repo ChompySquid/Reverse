@@ -93,7 +93,10 @@
 
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        audio: {
+          echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+          channelCount: { ideal: 1 }, sampleRate: { ideal: 48000 }
+        }
       });
     } catch (e) {
       state = 'idle'; refresh();
@@ -102,23 +105,89 @@
       return;
     }
 
+    // Preferred path: capture raw, uncompressed audio (best quality).
+    if (await startPcmCapture()) {
+      state = 'recording'; refresh();
+      setStatus('Recording… tap to stop');
+      return;
+    }
+
+    // Fallback: MediaRecorder at a high bitrate.
     const type = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm']
       .find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
     try {
-      mediaRecorder = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+      mediaRecorder = new MediaRecorder(stream, type
+        ? { mimeType: type, audioBitsPerSecond: 256000 }
+        : { audioBitsPerSecond: 256000 });
     } catch (e) {
       setError('Recording is not supported on this browser.');
       stream.getTracks().forEach(t => t.stop());
       return;
     }
     mediaRecorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
-    mediaRecorder.onstop = onRecordingStopped;
+    mediaRecorder.onstop = () => onRecordingStopped();
     mediaRecorder.start();
     state = 'recording'; refresh();
     setStatus('Recording… tap to stop');
   }
 
+  // ---- Raw PCM capture via AudioWorklet ----
+  let pcm = null, pcmReady = false;
+
+  async function startPcmCapture() {
+    if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return false;
+    try {
+      if (!pcmReady) {
+        const code = `class PcmRecorder extends AudioWorkletProcessor {
+          process(inputs) {
+            const ch = inputs[0] && inputs[0][0];
+            if (ch) this.port.postMessage(ch.slice(0));
+            return true;
+          }
+        }
+        registerProcessor('pcm-recorder', PcmRecorder);`;
+        const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+        await ctx.audioWorklet.addModule(url);
+        URL.revokeObjectURL(url);
+        pcmReady = true;
+      }
+      const src = ctx.createMediaStreamSource(stream);
+      const node = new AudioWorkletNode(ctx, 'pcm-recorder');
+      const mute = ctx.createGain();
+      mute.gain.value = 0; // keeps the node running without playing the mic through the speaker
+      const pcmChunks = [];
+      node.port.onmessage = e => pcmChunks.push(e.data);
+      src.connect(node); node.connect(mute); mute.connect(ctx.destination);
+      pcm = { src, node, mute, pcmChunks };
+      return true;
+    } catch (e) {
+      pcm = null;
+      return false;
+    }
+  }
+
+  function finishPcmCapture() {
+    const { src, node, mute, pcmChunks } = pcm;
+    pcm = null;
+    src.disconnect(); node.disconnect(); mute.disconnect();
+    node.port.onmessage = null;
+    let total = 0;
+    for (const c of pcmChunks) total += c.length;
+    if (!total) return { length: 0 };
+    const buf = ctx.createBuffer(1, total, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    let o = 0;
+    for (const c of pcmChunks) { data.set(c, o); o += c.length; }
+    return buf;
+  }
+
   function stopRecording() {
+    if (pcm) {
+      state = 'processing'; refresh();
+      setStatus('Reversing…');
+      onRecordingStopped(finishPcmCapture());
+      return;
+    }
     if (mediaRecorder && mediaRecorder.state !== 'inactive') {
       state = 'processing'; refresh();
       setStatus('Reversing…');
@@ -126,12 +195,14 @@
     }
   }
 
-  async function onRecordingStopped() {
+  async function onRecordingStopped(pcmBuf) {
     stream.getTracks().forEach(t => t.stop());
     try {
-      const blob = new Blob(chunks, { type: mediaRecorder.mimeType || 'audio/mp4' });
-      const arrayBuf = await blob.arrayBuffer();
-      const audioBuf = await decode(arrayBuf);
+      let audioBuf = pcmBuf;
+      if (!audioBuf) {
+        const blob = new Blob(chunks, { type: mediaRecorder.mimeType || 'audio/mp4' });
+        audioBuf = await decode(await blob.arrayBuffer());
+      }
       if (!audioBuf.length) throw new Error('Recording was empty.');
 
       const reversed = reverseBuffer(audioBuf);
