@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Reverser">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#111111">
+<title>Reverser</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: #111; color: #f2f2f2;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Helvetica, Arial, sans-serif;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 28px; padding: env(safe-area-inset-top) 20px env(safe-area-inset-bottom);
+    user-select: none; -webkit-user-select: none;
+  }
+  #status { font-size: 18px; color: #9a9a9a; min-height: 24px; text-align: center; }
+  #rec {
+    width: 128px; height: 128px; border-radius: 50%; border: 0;
+    background: #e5322d; display: grid; place-items: center; cursor: pointer;
+    transition: transform .1s;
+  }
+  #rec:active { transform: scale(.95); }
+  #rec .icon { width: 46px; height: 46px; background: #fff; border-radius: 50%; }
+  #rec.recording { background: #333; }
+  #rec.recording .icon { background: #e5322d; border-radius: 8px; width: 42px; height: 42px; animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity: .55; } }
+  .play {
+    width: 100%; max-width: 280px; padding: 16px; font-size: 18px; font-weight: 600;
+    border: 0; border-radius: 14px; background: #2f7cf6; color: #fff; cursor: pointer;
+  }
+  .play.alt { background: #34a853; }
+  .play:disabled { background: #2a2a2a; color: #666; cursor: default; }
+  #err { color: #ff6b6b; font-size: 14px; max-width: 300px; text-align: center; min-height: 18px; }
+</style>
+</head>
+<body>
+  <div id="status">Tap the mic to record</div>
+  <button id="rec" aria-label="Record"><span class="icon"></span></button>
+  <button id="playRev" class="play" disabled>▶ Play Reversed</button>
+  <button id="playOrig" class="play alt" disabled>▶ Play Original</button>
+  <div id="err"></div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const recBtn = $('rec'), revBtn = $('playRev'), origBtn = $('playOrig');
+  const statusEl = $('status'), errEl = $('err');
+
+  const AC = window.AudioContext || window.webkitAudioContext;
+  let ctx = null;
+
+  let mediaRecorder = null, stream = null, chunks = [];
+  let state = 'idle'; // idle | recording | processing | ready
+  let urls = { original: null, reversed: null };
+  let player = null, playing = null; // playing: 'original' | 'reversed' | null
+
+  function setStatus(t) { statusEl.textContent = t; }
+  function setError(t) { errEl.textContent = t || ''; }
+
+  function refresh() {
+    recBtn.classList.toggle('recording', state === 'recording');
+    recBtn.disabled = state === 'processing';
+    const ready = state === 'ready';
+    revBtn.disabled = !ready;
+    origBtn.disabled = !ready;
+    revBtn.textContent = playing === 'reversed' ? '■ Stop' : '▶ Play Reversed';
+    origBtn.textContent = playing === 'original' ? '■ Stop' : '▶ Play Original';
+  }
+
+  // ---- Delete previous audio ----
+  function clearAudio() {
+    stopPlayback();
+    for (const k of ['original', 'reversed']) {
+      if (urls[k]) URL.revokeObjectURL(urls[k]);
+      urls[k] = null;
+    }
+    chunks = [];
+  }
+
+  // ---- Recording ----
+  async function startRecording() {
+    setError('');
+    clearAudio();
+    if (!ctx) ctx = new AC();
+    if (ctx.state === 'suspended') ctx.resume();
+
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      });
+    } catch (e) {
+      state = 'idle'; refresh();
+      setStatus('Tap the mic to record');
+      setError('Microphone access denied. Allow it in Settings > Safari > Microphone, then reload.');
+      return;
+    }
+
+    const type = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm']
+      .find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+    try {
+      mediaRecorder = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+    } catch (e) {
+      setError('Recording is not supported on this browser.');
+      stream.getTracks().forEach(t => t.stop());
+      return;
+    }
+    mediaRecorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    mediaRecorder.onstop = onRecordingStopped;
+    mediaRecorder.start();
+    state = 'recording'; refresh();
+    setStatus('Recording… tap to stop');
+  }
+
+  function stopRecording() {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      state = 'processing'; refresh();
+      setStatus('Reversing…');
+      mediaRecorder.stop();
+    }
+  }
+
+  async function onRecordingStopped() {
+    stream.getTracks().forEach(t => t.stop());
+    try {
+      const blob = new Blob(chunks, { type: mediaRecorder.mimeType || 'audio/mp4' });
+      const arrayBuf = await blob.arrayBuffer();
+      const audioBuf = await decode(arrayBuf);
+      if (!audioBuf.length) throw new Error('Recording was empty.');
+
+      const reversed = reverseBuffer(audioBuf);
+      urls.original = URL.createObjectURL(encodeWav(audioBuf));
+      urls.reversed = URL.createObjectURL(encodeWav(reversed));
+      state = 'ready'; refresh();
+      setStatus('Ready to play');
+    } catch (e) {
+      state = 'idle'; refresh();
+      setStatus('Tap the mic to record');
+      setError('Could not process audio: ' + (e.message || e));
+    }
+  }
+
+  function decode(arrayBuf) {
+    return new Promise((resolve, reject) => {
+      const p = ctx.decodeAudioData(arrayBuf, resolve, reject);
+      if (p && p.then) p.then(resolve, reject);
+    });
+  }
+
+  // ---- Reverse ----
+  function reverseBuffer(buf) {
+    const out = ctx.createBuffer(buf.numberOfChannels, buf.length, buf.sampleRate);
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      const src = buf.getChannelData(c);
+      const dst = out.getChannelData(c);
+      for (let i = 0, n = src.length; i < n; i++) dst[i] = src[n - 1 - i];
+    }
+    return out;
+  }
+
+  // ---- WAV encoding (16-bit PCM) ----
+  function encodeWav(buf) {
+    const ch = buf.numberOfChannels, len = buf.length, rate = buf.sampleRate;
+    const bytes = len * ch * 2;
+    const view = new DataView(new ArrayBuffer(44 + bytes));
+    const w = (o, s) => { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, 'RIFF'); view.setUint32(4, 36 + bytes, true); w(8, 'WAVE');
+    w(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+    view.setUint16(22, ch, true); view.setUint32(24, rate, true);
+    view.setUint32(28, rate * ch * 2, true); view.setUint16(32, ch * 2, true);
+    view.setUint16(34, 16, true); w(36, 'data'); view.setUint32(40, bytes, true);
+    const data = [];
+    for (let c = 0; c < ch; c++) data.push(buf.getChannelData(c));
+    let off = 44;
+    for (let i = 0; i < len; i++) {
+      for (let c = 0; c < ch; c++) {
+        const s = Math.max(-1, Math.min(1, data[c][i]));
+        view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        off += 2;
+      }
+    }
+    return new Blob([view], { type: 'audio/wav' });
+  }
+
+  // ---- Playback (HTMLAudioElement so the iPhone silent switch doesn't mute it) ----
+  function play(which) {
+    if (playing === which) { stopPlayback(); return; }
+    stopPlayback();
+    if (!urls[which]) return;
+    player = new Audio(urls[which]);
+    player.onended = () => { playing = null; player = null; refresh(); };
+    player.play().then(() => { playing = which; refresh(); })
+      .catch(e => setError('Could not play audio: ' + e.message));
+  }
+
+  function stopPlayback() {
+    if (player) { player.pause(); player = null; }
+    playing = null;
+    refresh();
+  }
+
+  recBtn.addEventListener('click', () => {
+    if (state === 'recording') stopRecording();
+    else if (state !== 'processing') startRecording();
+  });
+  revBtn.addEventListener('click', () => play('reversed'));
+  origBtn.addEventListener('click', () => play('original'));
+  refresh();
+})();
+</script>
+</body>
+</html>
